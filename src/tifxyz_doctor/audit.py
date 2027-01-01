@@ -17,6 +17,11 @@ from .topology import (
     label_components_8,
     valid_quad_mask,
 )
+from .uv_injectivity import (
+    UVInjectivityError,
+    triangulate_valid_cells,
+    uv_injectivity,
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,8 @@ class AuditConfig:
     nonlocal_uv_exclusion: int = 4
     max_proximity_points: int = 100_000
     max_proximity_pairs: int = 10_000
+    max_uv_injectivity_cells: int = 256
+    max_uv_injectivity_pairs: int = 64
 
 
 def _finite_values(values: np.ndarray) -> np.ndarray:
@@ -200,6 +207,8 @@ def _validate_config(config: AuditConfig) -> None:
         raise ValueError("proximity limits must be positive (pairs may be zero)")
     if config.nonlocal_uv_exclusion < 0:
         raise ValueError("nonlocal_uv_exclusion must be non-negative")
+    if config.max_uv_injectivity_cells < 0 or config.max_uv_injectivity_pairs < 0:
+        raise ValueError("UV injectivity limits must be non-negative")
 
 
 def _assign_edge_scores(
@@ -582,6 +591,168 @@ def _nonlocal_proximity(
         "pair_count": total_pairs,
         "pairs_truncated": truncated,
         "pairs": pair_records,
+    }
+
+
+def _unavailable_uv_injectivity(
+    *,
+    reason: str,
+    projection: str | None,
+    sample_stride: int,
+    sampled_cells: int,
+    total_valid_cells: int,
+    subsampled: bool,
+) -> dict[str, Any]:
+    return {
+        "available": False,
+        "reason": reason,
+        "projection": projection,
+        "diagonal": "official",
+        "sample_stride": int(sample_stride),
+        "sampled_cells": int(sampled_cells),
+        "total_valid_cells": int(total_valid_cells),
+        "subsampled": bool(subsampled),
+        "n_triangles": None,
+        "n_flipped": None,
+        "n_degenerate": None,
+        "n_nonadjacent_overlapping_pairs": None,
+        "n_adjacent_overlapping_pairs": None,
+        "overlap_area_fraction": None,
+        "total_uv_area": None,
+        "overlap_area_total": None,
+        "overlapping_pairs": None,
+        "adjacent_overlapping_pairs": None,
+    }
+
+
+def _choose_exact_projection_plane(
+    points: np.ndarray,
+    cell_normals: np.ndarray,
+    cell_valid_normals: np.ndarray,
+) -> tuple[str, np.ndarray]:
+    """Project 3-D points onto the dominant coordinate plane without rotation rounding."""
+    if bool(cell_valid_normals.any()):
+        mean_normal = np.sum(cell_normals[cell_valid_normals], axis=0, dtype=np.float64)
+        norm = float(np.linalg.norm(mean_normal))
+        if np.isfinite(mean_normal).all() and norm > 1e-12:
+            abs_n = np.abs(mean_normal)
+            if abs_n[2] >= abs_n[0] and abs_n[2] >= abs_n[1]:
+                if mean_normal[2] >= 0:
+                    return "xy", points[:, (0, 1)]
+                return "xy_flipped_y", np.stack([points[:, 0], -points[:, 1]], axis=1)
+            if abs_n[0] >= abs_n[1]:
+                if mean_normal[0] >= 0:
+                    return "yz", points[:, (1, 2)]
+                return "yz_flipped_z", np.stack([points[:, 1], -points[:, 2]], axis=1)
+            if mean_normal[1] >= 0:
+                return "zx", points[:, (2, 0)]
+            return "zx_flipped_x", np.stack([points[:, 2], -points[:, 0]], axis=1)
+    return "xy", points[:, (0, 1)]
+
+
+def _bounded_uv_injectivity(
+    coordinates: np.ndarray,
+    effective_valid: np.ndarray,
+    cell_normals: np.ndarray,
+    cell_valid_normals: np.ndarray,
+    config: AuditConfig,
+) -> dict[str, Any]:
+    """Run exact rational UV injectivity on a bounded deterministic grid sample."""
+    finite_cells = valid_quad_mask(effective_valid)
+    total_valid_cells = int(finite_cells.sum())
+    if config.max_uv_injectivity_cells == 0:
+        return _unavailable_uv_injectivity(
+            reason="disabled",
+            projection=None,
+            sample_stride=1,
+            sampled_cells=0,
+            total_valid_cells=total_valid_cells,
+            subsampled=False,
+        )
+    if total_valid_cells == 0:
+        return _unavailable_uv_injectivity(
+            reason="no_valid_cells",
+            projection=None,
+            sample_stride=1,
+            sampled_cells=0,
+            total_valid_cells=0,
+            subsampled=False,
+        )
+
+    if total_valid_cells <= config.max_uv_injectivity_cells:
+        stride = 1
+        sub_coords = coordinates
+        sub_cells = finite_cells
+        subsampled = False
+    else:
+        stride = max(
+            2,
+            math.ceil(math.sqrt(total_valid_cells / config.max_uv_injectivity_cells)),
+        )
+        sub_coords = coordinates[::stride, ::stride]
+        sub_cells = valid_quad_mask(effective_valid[::stride, ::stride])
+        subsampled = True
+        sub_cell_count = int(sub_cells.sum())
+        if sub_cell_count == 0:
+            # Sparse grids can miss valid quads on stride lines; fall back to
+            # an evenly spaced deterministic subset of original valid cells.
+            stride = 1
+            sub_coords = coordinates
+            sub_cells = finite_cells.copy()
+            sub_cell_count = total_valid_cells
+        if sub_cell_count > config.max_uv_injectivity_cells:
+            rows, cols = np.nonzero(sub_cells)
+            selection = (
+                np.arange(config.max_uv_injectivity_cells, dtype=np.int64) * rows.size
+            ) // config.max_uv_injectivity_cells
+            capped_cells = np.zeros(sub_cells.shape, dtype=bool)
+            capped_cells[rows[selection], cols[selection]] = True
+            sub_cells = capped_cells
+
+    sampled_cells = int(sub_cells.sum())
+    faces, vertex_rc = triangulate_valid_cells(sub_cells, diagonal="official")
+    points = sub_coords[vertex_rc[:, 0], vertex_rc[:, 1]]
+    projection, uv = _choose_exact_projection_plane(
+        points,
+        cell_normals,
+        cell_valid_normals,
+    )
+    try:
+        result = uv_injectivity(
+            faces,
+            uv,
+            area_tol=0.0,
+            max_listed_pairs=config.max_uv_injectivity_pairs,
+        )
+    except UVInjectivityError as exc:
+        return _unavailable_uv_injectivity(
+            reason=str(exc),
+            projection=projection,
+            sample_stride=stride,
+            sampled_cells=sampled_cells,
+            total_valid_cells=total_valid_cells,
+            subsampled=subsampled,
+        )
+    payload = result.as_dict()
+    return {
+        "available": payload["available"],
+        "reason": None,
+        "projection": projection,
+        "diagonal": "official",
+        "sample_stride": int(stride),
+        "sampled_cells": int(sampled_cells),
+        "total_valid_cells": int(total_valid_cells),
+        "subsampled": bool(subsampled),
+        "n_triangles": payload["n_triangles"],
+        "n_flipped": payload["n_flipped"],
+        "n_degenerate": payload["n_degenerate"],
+        "n_nonadjacent_overlapping_pairs": payload["n_nonadjacent_overlapping_pairs"],
+        "n_adjacent_overlapping_pairs": payload["n_adjacent_overlapping_pairs"],
+        "overlap_area_fraction": payload["overlap_area_fraction"],
+        "total_uv_area": payload["total_uv_area"],
+        "overlap_area_total": payload["overlap_area_total"],
+        "overlapping_pairs": payload["overlapping_pairs"],
+        "adjacent_overlapping_pairs": payload["adjacent_overlapping_pairs"],
     }
 
 
@@ -1260,6 +1431,14 @@ def audit_mesh(data: TifxyzData, config: AuditConfig | None = None) -> dict[str,
     review_cue_mask |= coherent_normal_step_cells
     review_score[coherent_normal_step_cells] = 1.0
 
+    uv_injectivity_summary = _bounded_uv_injectivity(
+        coordinates,
+        valid & finite_all,
+        cell_normals,
+        cell_valid_normals,
+        cfg,
+    )
+
     report = {
         "schema_version": "1.0.0",
         "tool": {"name": "tifxyz-doctor", "version": __version__},
@@ -1273,6 +1452,7 @@ def audit_mesh(data: TifxyzData, config: AuditConfig | None = None) -> dict[str,
         "geometry": geometry,
         "metadata": metadata_checks,
         "nonlocal_proximity": proximity,
+        "uv_injectivity": uv_injectivity_summary,
     }
     report["findings"] = _findings(integrity, topology, geometry, proximity)
     # Internal arrays are returned under a private key and removed by serializers.

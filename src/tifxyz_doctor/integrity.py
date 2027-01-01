@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,9 @@ import numpy as np
 
 REQUIRED_FILES = ("x.tif", "y.tif", "z.tif", "meta.json")
 SCHEMA_VERSION = "tifxyz-integrity-v1"
+TIFF_TAG_IMAGE_SOURCE_DATA = 37724
+_ADOBE_PS_BLOCK_PREFIX = b"Adobe Photoshop Document Data Block\x00"
+_ADOBE_8BIM_LAYR_MAGIC = _ADOBE_PS_BLOCK_PREFIX + b"8BIMLayr"
 
 _SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
 
@@ -69,6 +73,107 @@ class _Findings:
         )
 
 
+def _coerce_tag_bytes(raw_value: Any) -> bytes | None:
+    if isinstance(raw_value, (bytes, bytearray, memoryview)):
+        return bytes(raw_value)
+    if isinstance(raw_value, (tuple, list)) and all(
+        isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 255
+        for item in raw_value
+    ):
+        return bytes(raw_value)
+    return None
+
+
+def parse_tiff_8bimlayr(data: bytes | bytearray | memoryview) -> dict[str, Any]:
+    """Parse PSD ``8BIMLayr`` records from raw TIFF tag 37724 bytes.
+
+    Uses only stdlib ``struct`` and enforces bounds checks on every field.
+    Adobe PSD layer flag bit 1 (``0x02``) indicates a hidden layer.
+    """
+    tag = bytes(data)
+    if not tag.startswith(_ADOBE_8BIM_LAYR_MAGIC):
+        raise ValueError("Missing Adobe Photoshop 8BIMLayr header in tag 37724")
+    if len(tag) < 50:
+        raise ValueError("Truncated 8BIMLayr header")
+
+    size, raw_count = struct.unpack_from(">Ih", tag, 44)
+    block_end = 48 + size
+    if size < 2 or block_end > len(tag):
+        raise ValueError("8BIMLayr block size is out of bounds for tag length")
+
+    n_layers = abs(raw_count)
+    k = 50
+    layers: list[dict[str, Any]] = []
+    visible_layers: list[int] = []
+    hidden_layers: list[int] = []
+    payload = 0
+    for idx in range(n_layers):
+        if k + 18 > block_end:
+            raise ValueError(f"Truncated header in layer {idx + 1}")
+        top, left, bottom, right, n_ch = struct.unpack_from(">iiiiH", tag, k)
+        k += 18
+        if k + 6 * n_ch > block_end:
+            raise ValueError(f"Truncated channel records in layer {idx + 1}")
+        ch_ids: list[int] = []
+        for _ in range(n_ch):
+            ch_id, ch_len = struct.unpack_from(">hI", tag, k)
+            ch_ids.append(int(ch_id))
+            if ch_len < 2:
+                raise ValueError(f"Invalid channel length {ch_len} in layer {idx + 1}")
+            payload += ch_len
+            k += 6
+        if k + 16 > block_end:
+            raise ValueError(f"Truncated blend record in layer {idx + 1}")
+        if tag[k : k + 4] != b"8BIM":
+            raise ValueError(f"Missing 8BIM signature in layer {idx + 1}")
+        flags = tag[k + 10]
+        is_visible = not bool(flags & 2)
+        extra_len = struct.unpack_from(">I", tag, k + 12)[0]
+        if k + 16 + extra_len > block_end:
+            raise ValueError(f"Truncated extra data in layer {idx + 1}")
+        k += 16 + extra_len
+        if is_visible:
+            visible_layers.append(idx + 1)
+        else:
+            hidden_layers.append(idx + 1)
+        layers.append(
+            {
+                "index": idx + 1,
+                "bounds_tlbr": [int(top), int(left), int(bottom), int(right)],
+                "channels": ch_ids,
+                "visible": is_visible,
+            }
+        )
+
+    rem = block_end - k - payload
+    if rem not in (0, 1):
+        raise ValueError(f"Unexpected 8BIMLayr trailer length: {rem}")
+    return {
+        "layer_count": n_layers,
+        "visible_layers": visible_layers,
+        "hidden_layers": hidden_layers,
+        "layers": layers,
+    }
+
+
+def inspect_tiff_layers(tiff_input: str | Path | bytes | bytearray | memoryview) -> dict[str, Any]:
+    """Read and parse Adobe ``8BIMLayr`` records from TIFF tag 37724 using Pillow."""
+    if isinstance(tiff_input, (bytes, bytearray, memoryview)):
+        return parse_tiff_8bimlayr(tiff_input)
+
+    from PIL import Image
+
+    with Image.open(tiff_input) as image:
+        tag_v2 = getattr(image, "tag_v2", None)
+        raw_tag = tag_v2.get(TIFF_TAG_IMAGE_SOURCE_DATA) if tag_v2 is not None else None
+    if raw_tag is None:
+        raise ValueError(f"TIFF tag 37724 (ImageSourceData) not found in {tiff_input}")
+    tag_bytes = _coerce_tag_bytes(raw_tag)
+    if tag_bytes is None:
+        raise ValueError(f"TIFF tag 37724 in {tiff_input} is not a byte payload")
+    return parse_tiff_8bimlayr(tag_bytes)
+
+
 def _empty_tiff_info(filename: str) -> dict[str, Any]:
     return {
         "filename": filename,
@@ -77,7 +182,56 @@ def _empty_tiff_info(filename: str) -> dict[str, Any]:
         "dtype": None,
         "mode": None,
         "frames": None,
+        "layers": None,
     }
+
+
+def _inspect_raw_tiff_layers(
+    raw_layer_tag: Any,
+    *,
+    filename: str,
+    info: dict[str, Any],
+    findings: _Findings,
+) -> None:
+    if raw_layer_tag is None:
+        return
+    tag_bytes = _coerce_tag_bytes(raw_layer_tag)
+    if tag_bytes is not None and tag_bytes.startswith(_ADOBE_8BIM_LAYR_MAGIC):
+        try:
+            parsed = parse_tiff_8bimlayr(tag_bytes)
+        except ValueError as exc:
+            findings.add(
+                "warning",
+                "tiff-layer-metadata-invalid",
+                f"{filename} has unreadable Adobe 8BIMLayr tag 37724 metadata: {exc}",
+                file=filename,
+            )
+            return
+        info["layers"] = parsed
+        hidden = parsed["hidden_layers"]
+        if hidden:
+            layer_list = ", ".join(str(index) for index in hidden)
+            findings.add(
+                "warning",
+                "tiff-hidden-layer",
+                (
+                    f"{filename} contains {len(hidden)} hidden Adobe 8BIMLayr "
+                    f"layer(s) in TIFF tag 37724 (layer index: {layer_list}); "
+                    "flattened readers may not reflect hidden layer content."
+                ),
+                file=filename,
+                count=len(hidden),
+            )
+    elif tag_bytes is None or len(tag_bytes) > 0:
+        findings.add(
+            "info",
+            "tiff-image-source-data-unparsed",
+            (
+                f"{filename} contains TIFF tag 37724 (ImageSourceData) without "
+                "a leading Adobe 8BIMLayr block; layer visibility was not parsed."
+            ),
+            file=filename,
+        )
 
 
 def _read_tiff(
@@ -88,12 +242,19 @@ def _read_tiff(
 ) -> _ImageRead:
     """Read one TIFF without coercing its dtype or dimensionality."""
     info = _empty_tiff_info(path.name)
+    raw_layer_tag: Any = None
     try:
         from PIL import Image
 
         with Image.open(path) as image:
             frames = int(getattr(image, "n_frames", 1))
             mode = str(image.mode)
+            tag_v2 = getattr(image, "tag_v2", None)
+            if tag_v2 is not None:
+                try:
+                    raw_layer_tag = tag_v2.get(TIFF_TAG_IMAGE_SOURCE_DATA)
+                except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                    raw_layer_tag = None
             image.load()
             array = np.asarray(image)
     except Exception as exc:
@@ -113,6 +274,12 @@ def _read_tiff(
             "mode": mode,
             "frames": frames,
         }
+    )
+    _inspect_raw_tiff_layers(
+        raw_layer_tag,
+        filename=path.name,
+        info=info,
+        findings=findings,
     )
 
     if frames != 1:
@@ -468,6 +635,206 @@ def _bbox_comparison(
     return result
 
 
+def _empty_mask_png_info() -> dict[str, Any]:
+    return {
+        "filename": "mask.png",
+        "readable": False,
+        "shape": None,
+        "dtype": None,
+        "mode": None,
+        "frames": None,
+        "shape_relation": "unknown",
+        "scale_factors_yx": None,
+        "shape_matches_x": None,
+        "values": None,
+        "mask_tif_disagreement_count": None,
+    }
+
+
+def _read_mask_png(
+    path: Path,
+    *,
+    x_shape: tuple[int, int] | None,
+    mask_present: bool,
+    mask_tif: np.ndarray | None,
+    findings: _Findings,
+) -> dict[str, Any]:
+    """Audit optional ``mask.png`` shape, dtype, mode, and mask.tif interoperability."""
+    info = _empty_mask_png_info()
+    if not mask_present:
+        findings.add(
+            "warning",
+            "mask-png-without-mask-tif",
+            (
+                "mask.png is present without mask.tif; canonical Villa Python and "
+                "C++ TIFXYZ loaders only read mask.tif and ignore mask.png."
+            ),
+            file="mask.png",
+        )
+
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            frames = int(getattr(image, "n_frames", 1))
+            mode = str(image.mode)
+            image.load()
+            array = np.asarray(image)
+    except Exception as exc:
+        findings.add(
+            "error",
+            "mask-png-unreadable",
+            f"mask.png could not be decoded by Pillow: {type(exc).__name__}: {exc}",
+            file="mask.png",
+        )
+        return info
+
+    info.update(
+        {
+            "readable": True,
+            "shape": [int(value) for value in array.shape],
+            "dtype": str(array.dtype),
+            "mode": mode,
+            "frames": frames,
+        }
+    )
+
+    if frames != 1:
+        findings.add(
+            "error",
+            "mask-png-multiple-images",
+            f"mask.png contains {frames} frames; a mask PNG must be single-image.",
+            file="mask.png",
+            count=frames,
+        )
+
+    spatial_shape: tuple[int, int] | None = None
+    if array.ndim >= 2:
+        spatial_shape = (int(array.shape[0]), int(array.shape[1]))
+
+    if array.ndim != 2:
+        findings.add(
+            "warning",
+            "mask-png-not-2d",
+            (
+                f"mask.png has shape {tuple(array.shape)} (mode {mode!r}); "
+                "a portable mask should be a single-channel 2-D uint8 grayscale image."
+            ),
+            file="mask.png",
+        )
+    else:
+        if array.dtype != np.dtype(np.uint8):
+            findings.add(
+                "warning",
+                "mask-png-dtype-nonstandard",
+                (
+                    f"mask.png has dtype {array.dtype} (mode {mode!r}); "
+                    "uint8 grayscale (mode 'L') with values 0 and 255 is the "
+                    "portable mask representation."
+                ),
+                file="mask.png",
+            )
+        elif mode != "L":
+            findings.add(
+                "warning",
+                "mask-png-mode-nonstandard",
+                (
+                    f"mask.png has Pillow mode {mode!r} with dtype uint8; "
+                    "grayscale mode 'L' avoids palette or channel ambiguity."
+                ),
+                file="mask.png",
+            )
+
+        is_supported_numeric = (
+            np.issubdtype(array.dtype, np.integer)
+            or np.issubdtype(array.dtype, np.floating)
+            or np.issubdtype(array.dtype, np.bool_)
+        )
+        if is_supported_numeric:
+            if np.issubdtype(array.dtype, np.bool_):
+                values = {
+                    "zero": int((~array).sum()),
+                    "low_nonzero_below_255": int(array.sum()),
+                    "at_least_255": 0,
+                    "nonfinite": 0,
+                }
+            else:
+                finite_mask = np.isfinite(array)
+                values = {
+                    "zero": int((finite_mask & (array == 0)).sum()),
+                    "low_nonzero_below_255": int(
+                        (finite_mask & (array != 0) & (array < 255)).sum()
+                    ),
+                    "at_least_255": int((finite_mask & (array >= 255)).sum()),
+                    "nonfinite": int((~finite_mask).sum()),
+                }
+            info["values"] = values
+            if values["nonfinite"]:
+                findings.add(
+                    "error",
+                    "mask-png-nonfinite",
+                    f"mask.png contains {values['nonfinite']} NaN or infinity value(s).",
+                    file="mask.png",
+                    count=values["nonfinite"],
+                )
+            if values["low_nonzero_below_255"]:
+                findings.add(
+                    "warning",
+                    "mask-png-nonbinary-values",
+                    (
+                        f"mask.png contains {values['low_nonzero_below_255']} nonzero "
+                        "value(s) below 255; use 0 and 255 for interoperability with "
+                        "mask.tif semantics."
+                    ),
+                    file="mask.png",
+                    count=values["low_nonzero_below_255"],
+                )
+
+    if spatial_shape is not None and x_shape is not None:
+        relation, factors = _mask_relation(spatial_shape, x_shape)
+        info["shape_relation"] = relation
+        info["scale_factors_yx"] = (
+            [int(factors[0]), int(factors[1])] if factors is not None else None
+        )
+        info["shape_matches_x"] = relation == "exact"
+        if relation != "exact":
+            detail = (
+                f"an integer multiple ({factors[0]}x{factors[1]}) of"
+                if relation == "integer_multiple" and factors is not None
+                else "incompatible with"
+            )
+            findings.add(
+                "warning",
+                "mask-png-shape-mismatch",
+                f"mask.png shape {spatial_shape} is {detail} x.tif shape {x_shape}.",
+                file="mask.png",
+            )
+
+    if (
+        array.ndim == 2
+        and mask_tif is not None
+        and mask_tif.ndim == 2
+        and x_shape is not None
+        and spatial_shape == x_shape
+        and tuple(mask_tif.shape) == x_shape
+    ):
+        disagreements = int(((array != 0) ^ (mask_tif != 0)).sum())
+        info["mask_tif_disagreement_count"] = disagreements
+        if disagreements:
+            findings.add(
+                "warning",
+                "mask-png-mask-tif-disagreement",
+                (
+                    f"mask.png and mask.tif disagree on binary validity (!= 0) at "
+                    f"{disagreements} pixel(s)."
+                ),
+                file="mask.png",
+                count=disagreements,
+            )
+
+    return info
+
+
 def _empty_report(path: Path) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -477,6 +844,7 @@ def _empty_report(path: Path) -> dict[str, Any]:
         "files": {
             "required": {name: False for name in REQUIRED_FILES},
             "optional_mask": False,
+            "optional_mask_png": False,
         },
         "metadata": {
             "readable": False,
@@ -496,6 +864,7 @@ def _empty_report(path: Path) -> dict[str, Any]:
             "z": _empty_tiff_info("z.tif"),
             "mask": None,
         },
+        "mask_png": None,
         "coordinates": {
             "shape": None,
             "vertex_count": None,
@@ -581,9 +950,11 @@ def audit_tifxyz_integrity(path: str | Path) -> dict[str, Any]:
         name: bool((directory / name).is_file()) for name in REQUIRED_FILES
     }
     mask_present = bool((directory / "mask.tif").is_file())
+    mask_png_present = bool((directory / "mask.png").is_file())
     report["files"] = {
         "required": required_presence,
         "optional_mask": mask_present,
+        "optional_mask_png": mask_png_present,
     }
     report["validity"]["mask_present"] = mask_present
 
@@ -620,6 +991,21 @@ def audit_tifxyz_integrity(path: str | Path) -> dict[str, Any]:
             findings=findings,
         )
         report["tiffs"]["mask"] = mask_read.info
+
+    if mask_png_present:
+        x_read = coordinate_reads.get("x")
+        x_shape = (
+            (int(x_read.array.shape[0]), int(x_read.array.shape[1]))
+            if x_read is not None and x_read.array is not None
+            else None
+        )
+        report["mask_png"] = _read_mask_png(
+            directory / "mask.png",
+            x_shape=x_shape,
+            mask_present=mask_present,
+            mask_tif=mask_read.array if mask_read is not None else None,
+            findings=findings,
+        )
 
     if not all(
         axis in coordinate_reads and coordinate_reads[axis].array is not None
